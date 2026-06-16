@@ -1,0 +1,194 @@
+name: CI/CD Pipeline
+
+# dev     → builds only changed services → ECR test/   → rollout restart test ns
+# staging → same but ECR staging/ → staging ns  (requires manual approval)
+
+on:
+  push:
+    branches: [test, staging]
+    paths-ignore:
+      - 'eks/**'
+
+env:
+  AWS_REGION: ap-south-2
+  ECR_REGISTRY: 244771015851.dkr.ecr.ap-south-2.amazonaws.com
+  CLUSTER_NAME: NonProd
+
+permissions:
+  contents: write
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  dev branch → test namespace
+# ══════════════════════════════════════════════════════════════════════════════
+jobs:
+  deploy-test:
+    name: Build & Deploy → test namespace
+    if: github.ref_name == 'test'
+    runs-on: [self-hosted, linux]
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set env
+        run: |
+          echo "NS=test"                               >> $GITHUB_ENV
+          echo "ECR_ENV=test"                          >> $GITHUB_ENV
+          echo "BUILD_TAG=build-${{ github.run_number }}" >> $GITHUB_ENV
+
+      - name: Login to ECR
+        run: |
+          aws ecr get-login-password --region $AWS_REGION \
+            | docker login --username AWS --password-stdin $ECR_REGISTRY
+
+      - name: Build & push changed services
+        env:
+          BEFORE: ${{ github.event.before }}
+          SHA:    ${{ github.sha }}
+        run: |
+          # On new branch push BEFORE is all-zeros → build everything
+          if [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            CHANGED=$(git show --name-only --format="" HEAD)
+          else
+            CHANGED=$(git diff --name-only "$BEFORE" "$SHA")
+          fi
+          echo "Changed files: $CHANGED"
+
+          BUILT=""
+          for SVC in api-gateway user-svc product-svc order-svc notification-svc frontend; do
+            if echo "$CHANGED" | grep -q "^src/$SVC/"; then
+              echo "━━━ Building $SVC ━━━"
+              # Pull previous image as cache layer source (fails silently on first build)
+              docker pull $ECR_REGISTRY/$ECR_ENV/$SVC:latest 2>/dev/null || true
+              docker build \
+                --cache-from $ECR_REGISTRY/$ECR_ENV/$SVC:latest \
+                -t $ECR_REGISTRY/$ECR_ENV/$SVC:latest \
+                -t $ECR_REGISTRY/$ECR_ENV/$SVC:$BUILD_TAG \
+                src/$SVC
+              docker push $ECR_REGISTRY/$ECR_ENV/$SVC:latest
+              docker push $ECR_REGISTRY/$ECR_ENV/$SVC:$BUILD_TAG
+              BUILT="$BUILT $SVC"
+            fi
+          done
+
+          if [ -z "$BUILT" ]; then
+            echo "No application code changed — skipping build & deploy"
+          fi
+          echo "BUILT_SERVICES=$BUILT" >> $GITHUB_ENV
+
+      - name: Update deployment manifest with build tag
+        if: env.BUILT_SERVICES != ''
+        run: |
+          for SVC in $BUILT_SERVICES; do
+            sed -i "s|/$ECR_ENV/$SVC:.*|/$ECR_ENV/$SVC:$BUILD_TAG|g" eks/non-prod/$NS/deployments.yaml
+          done
+
+      - name: Commit & push updated manifest
+        if: env.BUILT_SERVICES != ''
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add eks/non-prod/$NS/deployments.yaml
+          git diff --cached --quiet || git commit -m "ci: update $NS images to $BUILD_TAG [skip ci]"
+          git push origin ${{ github.ref_name }}
+
+      - name: Rollout restart changed services
+        if: env.BUILT_SERVICES != ''
+        run: |
+          aws eks update-kubeconfig --region $AWS_REGION --name $CLUSTER_NAME
+          for SVC in $BUILT_SERVICES; do
+            kubectl rollout restart deployment/$SVC -n $NS
+            kubectl rollout status  deployment/$SVC -n $NS --timeout=120s
+          done
+
+      - name: Prune dangling images (keep build cache)
+        if: always()
+        run: docker image prune -f
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  staging branch → staging namespace  (requires approval via GitHub Environment)
+# ══════════════════════════════════════════════════════════════════════════════
+  deploy-staging:
+    name: Build & Deploy → staging namespace
+    if: github.ref_name == 'staging'
+    runs-on: [self-hosted, linux]
+    environment: staging   # configure Required Reviewers in Settings → Environments
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set env
+        run: |
+          echo "NS=staging"                            >> $GITHUB_ENV
+          echo "ECR_ENV=staging"                       >> $GITHUB_ENV
+          echo "BUILD_TAG=build-${{ github.run_number }}" >> $GITHUB_ENV
+
+      - name: Login to ECR
+        run: |
+          aws ecr get-login-password --region $AWS_REGION \
+            | docker login --username AWS --password-stdin $ECR_REGISTRY
+
+      - name: Build & push changed services
+        env:
+          BEFORE: ${{ github.event.before }}
+          SHA:    ${{ github.sha }}
+        run: |
+          if [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            CHANGED=$(git show --name-only --format="" HEAD)
+          else
+            CHANGED=$(git diff --name-only "$BEFORE" "$SHA")
+          fi
+          echo "Changed files: $CHANGED"
+
+          BUILT=""
+          for SVC in api-gateway user-svc product-svc order-svc notification-svc frontend; do
+            if echo "$CHANGED" | grep -q "^src/$SVC/"; then
+              echo "━━━ Building $SVC ━━━"
+              docker pull $ECR_REGISTRY/$ECR_ENV/$SVC:latest 2>/dev/null || true
+              docker build \
+                --cache-from $ECR_REGISTRY/$ECR_ENV/$SVC:latest \
+                -t $ECR_REGISTRY/$ECR_ENV/$SVC:latest \
+                -t $ECR_REGISTRY/$ECR_ENV/$SVC:$BUILD_TAG \
+                src/$SVC
+              docker push $ECR_REGISTRY/$ECR_ENV/$SVC:latest
+              docker push $ECR_REGISTRY/$ECR_ENV/$SVC:$BUILD_TAG
+              BUILT="$BUILT $SVC"
+            fi
+          done
+
+          if [ -z "$BUILT" ]; then
+            echo "No application code changed — skipping build & deploy"
+          fi
+          echo "BUILT_SERVICES=$BUILT" >> $GITHUB_ENV
+
+      - name: Update deployment manifest with build tag
+        if: env.BUILT_SERVICES != ''
+        run: |
+          for SVC in $BUILT_SERVICES; do
+            sed -i "s|/$ECR_ENV/$SVC:.*|/$ECR_ENV/$SVC:$BUILD_TAG|g" eks/non-prod/$NS/deployments.yaml
+          done
+
+      - name: Commit & push updated manifest
+        if: env.BUILT_SERVICES != ''
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add eks/non-prod/$NS/deployments.yaml
+          git diff --cached --quiet || git commit -m "ci: update $NS images to $BUILD_TAG [skip ci]"
+          git push origin ${{ github.ref_name }}
+
+      - name: Rollout restart changed services
+        if: env.BUILT_SERVICES != ''
+        run: |
+          aws eks update-kubeconfig --region $AWS_REGION --name $CLUSTER_NAME
+          for SVC in $BUILT_SERVICES; do
+            kubectl rollout restart deployment/$SVC -n $NS
+            kubectl rollout status  deployment/$SVC -n $NS --timeout=120s
+          done
+
+      - name: Prune dangling images (keep build cache)
+        if: always()
+        run: docker image prune -f
